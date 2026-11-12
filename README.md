@@ -453,6 +453,15 @@ as random sampling.
 Collect NAT translation events as NetFlow Event Logging (NEL) for NetFlow
 v9/IPFIX, or as dummy flows for NetFlow v5. The default is `0`.
 
+Only connections involving NAT generate these events. Routed connections
+without NAT, including public-IP transit traffic, are excluded even though
+they have conntrack entries. Use packet-based traffic accounting to export
+flows for those connections.
+
+NAT events come from conntrack notifications independently of packet-based
+traffic accounting. The `targets`, `hooks`, `hooks_mark`, and `hooks_mark_mask`
+parameters do not enable, disable, or filter NAT event exports.
+
 For NetFlow v5 dummy flows:
 
 - Source IP and port contain the pre-NAT source.
