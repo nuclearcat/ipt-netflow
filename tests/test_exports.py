@@ -65,9 +65,9 @@ static void netflow_export_flow_v5(struct ipt_netflow *nf) {}
 static void netflow_export_flow_tpl(struct ipt_netflow *nf) {}
 static void free_templates(void) {}
 static int debug;
-static unsigned long jiffies=1000;
+#define jiffies ((unsigned long)get_jiffies_64())
 static unsigned engine_id=3;
-#define jiffies_to_msecs(x) (x)
+#define jiffies_to_msecs(x) ((uint32_t)((x)*(MSEC_PER_SEC/HZ)))
 static void do_gettimeofday(struct timeval *tv) {tv->tv_sec=123;tv->tv_usec=987654;}
 static unsigned char sent[2048];
 static int sent_size;
@@ -106,6 +106,14 @@ int main(int argc,char **argv) {
  }
  pdu_data_records=1;netflow_export_pdu_v5();
  assert(ntohl(((struct netflow5_pdu *)sent)->ts_unsecs)==987654000);
+ assert(ntohl(((struct netflow5_pdu *)sent)->ts_uptime)==(uint32_t)uptime_ms);
+ /* RFC 3954 section 11 has two templates, three flows and two options
+  * data records across four FlowSets. The header Count must be seven. */
+ netflow_switch_version(9);
+ pdu_data_records=5;pdu_tpl_records=2;pdu_data_used+=8;
+ netflow_export_pdu_v9();
+ assert(ntohs(((struct netflow9_pdu *)sent)->nr_records)==7);
+ assert(ntohl(((struct netflow9_pdu *)sent)->sys_uptime_ms)==(uint32_t)uptime_ms);
  assert(hash_metric(0,0,0,123)==123);
  assert(hash_metric(0,30000000,0,0)==100);
  assert(hash_metric(30000000,30000000,0,0)==200);
@@ -141,7 +149,8 @@ int main(int argc,char **argv) {
 '''
 code = (prefix + structs + globals_code + '\n' + spi + '\n' +
         function('pdu_have_space') + '\n' + function('pdu_grab_space') + '\n' +
-        '\n'.join(function(name) for name in ('netflow_export_pdu_v5',
+        '\n'.join(function(name) for name in ('netflow_uptime_ms',
+                                             'netflow_export_pdu_v5',
                                              'netflow_export_pdu_v9',
                                              'netflow_export_pdu_ipfix',
                                              'get_sys_init_time_ms',

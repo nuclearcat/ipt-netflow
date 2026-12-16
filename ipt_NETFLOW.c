@@ -317,7 +317,6 @@ static unsigned int pdu_seq[11];
 static unsigned int pdu_data_records = 0; /* Data records */
 static unsigned int pdu_flow_records = 0; /* Data records with flows (for stat only) */
 static unsigned int pdu_tpl_records = 0;
-static unsigned int pdu_set_records = 0; /* v9 FlowSet/IPFIX Set records in current PDU */
 static unsigned long pdu_ts_mod; /* ts(jiffies) of last flow */
 static unsigned int pdu_needs_export = 0;
 static union {
@@ -2783,6 +2782,13 @@ static void ipt_netflow_free(struct ipt_netflow *nf)
 	kmem_cache_free(ipt_netflow_cachep, nf);
 }
 
+/* v5 and v9 use the same 32-bit, boot-relative clock for the header and
+ * each flow. Remove the kernel's INITIAL_JIFFIES offset. */
+static inline __u32 netflow_uptime_ms(unsigned long ticks)
+{
+	return jiffies_to_msecs(ticks - INITIAL_JIFFIES);
+}
+
 /* cook pdu, send, and clean */
 /* only called in scan worker path */
 static void netflow_export_pdu_v5(void)
@@ -2798,7 +2804,7 @@ static void netflow_export_pdu_v5(void)
 
 	pdu.v5.version		= htons(5);
 	pdu.v5.nr_records	= htons(pdu_data_records);
-	pdu.v5.ts_uptime	= htonl(jiffies_to_msecs(jiffies));
+	pdu.v5.ts_uptime	= htonl(netflow_uptime_ms(jiffies));
 	do_gettimeofday(&tv);
 	pdu.v5.ts_usecs		= htonl(tv.tv_sec);
 	pdu.v5.ts_unsecs	= htonl(tv.tv_usec * 1000);
@@ -2817,7 +2823,7 @@ static void netflow_export_pdu_v5(void)
 
 	pdu_seq[5] += pdu_data_records;
 	pdu_count++;
-	pdu_flow_records = pdu_data_records = pdu_tpl_records = pdu_set_records = 0;
+	pdu_flow_records = pdu_data_records = pdu_tpl_records = 0;
 }
 
 /* only called in scan worker path */
@@ -2847,8 +2853,8 @@ static void netflow_export_flow_v5(struct ipt_netflow *nf)
 #endif
 	rec->nr_packets = htonl(nf->nr_packets);
 	rec->nr_octets	= htonl(nf->nr_bytes);
-	rec->first_ms	= htonl(jiffies_to_msecs(nf->nf_ts_first));
-	rec->last_ms	= htonl(jiffies_to_msecs(nf->nf_ts_last));
+	rec->first_ms	= htonl(netflow_uptime_ms(nf->nf_ts_first));
+	rec->last_ms	= htonl(netflow_uptime_ms(nf->nf_ts_last));
 	rec->s_port	= nf->tuple.s_port;
 	rec->d_port	= nf->tuple.d_port;
 	//rec->reserved	= 0; /* pdu is always zeroized for v5 in netflow_switch_version */
@@ -2892,8 +2898,9 @@ static void netflow_export_pdu_v9(void)
 		    pdu_data_records + pdu_tpl_records);
 
 	pdu.v9.version		= htons(9);
-	pdu.v9.nr_records	= htons(pdu_set_records);
-	pdu.v9.sys_uptime_ms	= htonl(jiffies_to_msecs(jiffies));
+	/* RFC 3954 sections 5.1 and 11 count every record in each FlowSet. */
+	pdu.v9.nr_records	= htons(pdu_data_records + pdu_tpl_records);
+	pdu.v9.sys_uptime_ms	= htonl(netflow_uptime_ms(jiffies));
 	do_gettimeofday(&tv);
 	pdu.v9.export_time_s	= htonl(tv.tv_sec);
 	pdu.v9.seq		= htonl(pdu_seq[9]);
@@ -2908,7 +2915,7 @@ static void netflow_export_pdu_v9(void)
 
 	pdu_seq[9]++;
 	pdu_count++;
-	pdu_flow_records = pdu_data_records = pdu_tpl_records = pdu_set_records = 0;
+	pdu_flow_records = pdu_data_records = pdu_tpl_records = 0;
 	pdu_data_used = pdu.v9.data;
 	pdu_flowset = NULL;
 }
@@ -2950,7 +2957,7 @@ static void netflow_export_pdu_ipfix(void)
 
 	pdu_seq[10] += pdu_data_records;
 	pdu_count++;
-	pdu_flow_records = pdu_data_records = pdu_tpl_records = pdu_set_records = 0;
+	pdu_flow_records = pdu_data_records = pdu_tpl_records = 0;
 	pdu_data_used = pdu.ipfix.data;
 	pdu_flowset = NULL;
 }
@@ -3663,7 +3670,6 @@ static void pdu_add_template(struct data_template *tpl)
 
 	pdu_flowset = NULL;
 	pdu_tpl_records++;
-	pdu_set_records++;
 }
 
 #ifdef ENABLE_DIRECTION
@@ -3747,8 +3753,8 @@ static inline void add_tpl_field(__u8 *ptr, const int type, const struct ipt_net
 		}
 #endif
 		break;
-	case FIRST_SWITCHED: put_unaligned_be32(jiffies_to_msecs(nf->nf_ts_first), ptr); break;
-	case LAST_SWITCHED:  put_unaligned_be32(jiffies_to_msecs(nf->nf_ts_last), ptr); break;
+	case FIRST_SWITCHED: put_unaligned_be32(netflow_uptime_ms(nf->nf_ts_first), ptr); break;
+	case LAST_SWITCHED:  put_unaligned_be32(netflow_uptime_ms(nf->nf_ts_last), ptr); break;
 	case flowStartMilliseconds: put_unaligned_be64(jiffies_to_ms_abs(nf->nf_ts_first), ptr); break;
 	case flowEndMilliseconds:   put_unaligned_be64(jiffies_to_ms_abs(nf->nf_ts_last), ptr); break;
 	case IPV4_SRC_ADDR:  put_unaligned(nf->tuple.src.ip, (__be32 *)ptr); break;
@@ -3905,7 +3911,6 @@ static unsigned char *alloc_record_tpl(struct data_template *tpl)
 		pdu_flowset->flowset_id = tpl->template_id_n;
 		pdu_flowset->length	= htons(sizeof(struct flowset_data));
 		ptr += sizeof(struct flowset_data);
-		pdu_set_records++;
 	}
 	return ptr;
 }
@@ -4456,7 +4461,7 @@ static void netflow_switch_version(const int ver)
 	}
 	pdu.version = htons(protocol);
 	free_templates();
-	pdu_flow_records = pdu_data_records = pdu_tpl_records = pdu_set_records = 0;
+	pdu_flow_records = pdu_data_records = pdu_tpl_records = 0;
 	pdu_flowset = NULL;
 	printk(KERN_INFO "ipt_NETFLOW protocol version %d (%s) enabled.\n",
 	    protocol, protocol == 10? "IPFIX" : "NetFlow");
