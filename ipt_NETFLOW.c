@@ -2370,6 +2370,21 @@ static inline int resolve_snmp(const struct net_device *ifc)
 	}
 	return ifc->ifindex;
 }
+
+#if defined(ENABLE_PHYSDEV) || defined(ENABLE_PHYSDEV_OVER)
+/* Bridge ingress may be stored as an ifindex. Only look up names for new
+ * flows, under RCU and in the packet's network namespace. */
+static inline int resolve_physdev(struct net *net, int index,
+				const struct net_device *fallback)
+{
+	const struct net_device *dev;
+
+	if (!index)
+		return resolve_snmp(fallback);
+	dev = dev_get_by_index_rcu(net, index);
+	return dev ? resolve_snmp(dev) : index;
+}
+#endif
 #endif /* SNMP_RULES */
 
 /* count how much character c is in the string */
@@ -5137,6 +5152,9 @@ static unsigned int netflow_target(
 	int options = 0;
 	int tcpoptions = 0;
 	struct stripe_entry *stripe;
+#ifdef ENABLE_PHYSDEV_OVER
+	int physinif;
+#endif
 
 	if (unlikely(
 #ifdef ENABLE_L2
@@ -5158,12 +5176,12 @@ static unsigned int netflow_target(
 
 	memset(&tuple, 0, sizeof(tuple));
 	tuple.l3proto = family;
+	tuple.i_ifc = if_in ? if_in->ifindex : -1;
 #ifdef ENABLE_PHYSDEV_OVER
-	if (nf_bridge_info_get(skb) && nf_bridge_info_get(skb)->physindev)
-		tuple.i_ifc = nf_bridge_info_get(skb)->physindev->ifindex;
-	else /* FALLTHROUGH */
+	physinif = nf_bridge_get_physinif(skb);
+	if (physinif)
+		tuple.i_ifc = physinif;
 #endif
-	tuple.i_ifc	= if_in? if_in->ifindex : -1;
 	tcp_flags	= 0;
 	s_mask		= 0;
 	d_mask		= 0;
@@ -5404,6 +5422,12 @@ do_protocols:
 	nf = ipt_netflow_find(&tuple, &stripe->hash[bucket]);
 	if (unlikely(!nf)) {
 		struct rtable *rt;
+#if defined(ENABLE_PHYSDEV) || defined(ENABLE_PHYSDEV_OVER)
+# ifndef ENABLE_PHYSDEV_OVER
+		int physinif = nf_bridge_get_physinif(skb);
+# endif
+		int physoutif = nf_bridge_get_physoutif(skb);
+#endif
 
 		if (unlikely(maxflows > 0 && atomic_read(&ipt_netflow_count) >= maxflows)) {
 			/* This is DOS attack prevention */
@@ -5434,35 +5458,31 @@ do_protocols:
 		nf->tcp_flags = tcp_flags;
 		nf->o_ifc = if_out? if_out->ifindex : -1;
 #ifdef ENABLE_PHYSDEV_OVER
-		if (nf_bridge_info_get(skb) && nf_bridge_info_get(skb)->physoutdev)
-			nf->o_ifc = nf_bridge_info_get(skb)->physoutdev->ifindex;
+		if (physoutif)
+			nf->o_ifc = physoutif;
 #endif
 
 #ifdef SNMP_RULES
 		rcu_read_lock();
-#else
-# define resolve_snmp(dev) ((dev)? (dev)->ifindex : -1)
-#endif
-/* copy and snmp-resolve device with physdev overriding normal dev */
-#define copy_dev(out, physdev, dev) \
-		if (nf_bridge_info_get(skb) && nf_bridge_info_get(skb)->physdev) \
-			out = resolve_snmp(nf_bridge_info_get(skb)->physdev); \
-		else \
-			out = resolve_snmp(dev);
-#ifdef ENABLE_PHYSDEV
-		copy_dev(nf->o_ifphys, physoutdev, if_out);
-		copy_dev(nf->i_ifphys, physindev, if_in);
-#endif
-#ifdef SNMP_RULES
+# if defined(ENABLE_PHYSDEV) || defined(ENABLE_PHYSDEV_OVER)
+		physinif = resolve_physdev(xt_net(par), physinif, if_in);
+		physoutif = resolve_physdev(xt_net(par), physoutif, if_out);
+# endif
 # ifdef ENABLE_PHYSDEV_OVER
-		copy_dev(nf->o_ifcr, physoutdev, if_out);
-		copy_dev(nf->i_ifcr, physindev, if_in);
+		nf->i_ifcr = physinif;
+		nf->o_ifcr = physoutif;
 # else
-		nf->o_ifcr = resolve_snmp(if_out);
 		nf->i_ifcr = resolve_snmp(if_in);
+		nf->o_ifcr = resolve_snmp(if_out);
 # endif
 		rcu_read_unlock();
-
+#elif defined(ENABLE_PHYSDEV)
+		physinif = physinif ?: nf->tuple.i_ifc;
+		physoutif = physoutif ?: nf->o_ifc;
+#endif
+#ifdef ENABLE_PHYSDEV
+		nf->i_ifphys = physinif;
+		nf->o_ifphys = physoutif;
 #endif
 		nf->s_mask = s_mask;
 		nf->d_mask = d_mask;

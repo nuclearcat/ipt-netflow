@@ -681,14 +681,18 @@ static inline int is_vlan_dev(struct net_device *dev)
 }
 #endif
 
-#ifdef CONFIG_BRIDGE_NETFILTER
-# ifndef HAVE_NF_BRIDGE_INFO_GET
-static inline struct nf_bridge_info *
-nf_bridge_info_get(const struct sk_buff *skb)
+#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && !defined(HAVE_NF_BRIDGE_GET_PHYSINIF)
+static inline int nf_bridge_get_physinif(const struct sk_buff *skb)
 {
-	return skb->nf_bridge;
+	return skb->nf_bridge && skb->nf_bridge->physindev ?
+		skb->nf_bridge->physindev->ifindex : 0;
 }
-# endif
+
+static inline int nf_bridge_get_physoutif(const struct sk_buff *skb)
+{
+	return skb->nf_bridge && skb->nf_bridge->physoutdev ?
+		skb->nf_bridge->physoutdev->ifindex : 0;
+}
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0)
