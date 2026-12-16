@@ -4559,7 +4559,7 @@ static inline int needs_export_rec(struct ipt_netflow *nf, const long i_timeout,
 	return (nf->flowEndReason = reason);
 }
 
-/* could be called with zero to flush cache and pdu */
+/* AND_FLUSH drains the flow cache and pending PDU. */
 /* this function is guaranteed to be called non-concurrently */
 /* return number of pdus sent */
 static int netflow_scan_and_export(const int flush)
@@ -4591,7 +4591,11 @@ static int netflow_scan_and_export(const int flush)
 	for (i = 0; i < LOCK_COUNT; i++) {
 		struct stripe_entry *stripe = &htable_stripes[i];
 
-		if (!spin_trylock_bh(&stripe->lock)) {
+		/* A periodic scan can retry later. A forced flush, including a
+		 * protocol or sampler change, must visit even busy stripes. */
+		if (flush)
+			spin_lock_bh(&stripe->lock);
+		else if (!spin_trylock_bh(&stripe->lock)) {
 			++wk_trylock;
 			continue;
 		}

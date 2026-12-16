@@ -62,7 +62,8 @@ static _Thread_local unsigned bh_depth;
 static void spin_lock_init(spinlock_t *p) {assert(!pthread_mutex_init(p,NULL));}
 static void spin_lock_bh(spinlock_t *p) {assert(!bh_depth++);mutex_lock(p);}
 static void spin_unlock_bh(spinlock_t *p) {assert(bh_depth--==1);mutex_unlock(p);}
-static int spin_trylock_bh(spinlock_t *p) {assert(!bh_depth);if(pthread_mutex_trylock(p))return 0;bh_depth++;return 1;}
+static int fail_trylock;
+static int spin_trylock_bh(spinlock_t *p) {assert(!bh_depth);if(fail_trylock || pthread_mutex_trylock(p))return 0;bh_depth++;return 1;}
 struct list_head {struct list_head *next,*prev;};
 #define INIT_LIST_HEAD(h) ((h)->next=(h)->prev=(h))
 #define LIST_HEAD(n) struct list_head n={&n,&n}
@@ -141,8 +142,8 @@ account_end = r'''
 #define STEADY 2048
 static _Thread_local unsigned wk_trylock,wk_count;
 #define jiffies 0
-#define needs_export_rec(nf,i,a,j) ((nf)->tuple.id>=STEADY)
-static void export_scan(void) {
+#define needs_export_rec(nf,i,a,j) (flush || (nf)->tuple.id>=STEADY)
+static void export_scan(int flush) {
  int i;
  struct ipt_netflow *nf,*tmp;
  LIST_HEAD(export_list);
@@ -211,7 +212,7 @@ static void *resizer(void *arg) {
 }
 static void *scanner(void *unused) {
  pthread_barrier_wait(&start_workers);
- while(!stop){export_scan();sched_yield();}return NULL;
+ while(!stop){export_scan(0);sched_yield();}return NULL;
 }
 int main(void) {
  int i;
@@ -269,13 +270,16 @@ end = r'''
  stop=1;assert(!pthread_join(scan_thread,NULL));
  assert(peak_tables==2);
  assert(!pthread_barrier_destroy(&start_workers));
- verify();export_scan();verify();
+ verify();export_scan(0);verify();
+ /* Model contention at every trylock. A periodic scan can defer work,
+  * but a forced flush must visit every stripe before it returns. */
+ fail_trylock=1;wk_trylock=0;
+ export_scan(0);assert(wk_trylock==LOCK_COUNT);
+ export_scan(1);assert(wk_trylock==LOCK_COUNT);
+ assert(exported==accounted && exported_bytes==accounted_bytes);
  for(unsigned n=0;n<LOCK_COUNT;n++) {
   struct stripe_entry *s=&htable_stripes[n];
-  while(!list_empty(&s->list)) {
-   struct ipt_netflow *nf=list_entry(s->list.next,struct ipt_netflow,flows_list);
-   list_del(&nf->flows_list);hlist_del(&nf->hlist);free(nf);
-  }
+  assert(list_empty(&s->list));
   assert(!pthread_mutex_destroy(&s->lock));
  }
  vfree(htable);assert(!live_tables);
