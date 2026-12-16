@@ -15,6 +15,7 @@ python3 tests/test_aggregation.py
 python3 tests/test_hashtable.py
 python3 tests/test_exports.py
 python3 tests/test_registration.py
+python3 -B tests/test_kernel_matrix.py
 python3 tests/test_snmp.py
 python3 tests/test_snmp.py --row
 ruby tests/test_irqtop.rb
@@ -67,6 +68,37 @@ spinlocks and matched-rule atomic usage counters remain. Removing the reported
 revision and reports its expected failures instead of exiting unsuccessfully.
 The synthetic kernel-service substitutes do not establish network reachability
 or replace live-kernel fault-injection, unloading, or concurrency testing.
+
+## Kernel CI
+
+[GitHub Actions](../.github/workflows/testing-kernels.yaml) runs the regression
+tests and the `latest-releases` kernel builds on pull requests, pushes to
+`master` and each Monday. It reads the [kernel.org release feed](https://www.kernel.org/releases.json)
+at run time, skips end-of-life releases and checks that the latest stable version
+is present. The matrix includes active stable and longterm releases and the
+current mainline release, including release candidates.
+
+Use **Run workflow** to select a different set. `worktree-matrix` uses the
+[pinned versions](../.github/kernel-matrix.json) shown in the README.
+`mainline-next` builds the upstream mainline and linux-next Git branches.
+`ubuntu-distro` builds against packaged Ubuntu headers. `all` combines the
+sets and deduplicates release versions. To preview the upstream jobs locally,
+run `python3 .github/kernel_matrix.py latest-releases`.
+
+Each upstream job builds an x86-64 kernel and boots it twice in QEMU, once
+with the default module and once with optional features enabled. The guest
+sends marked UDP traffic through the OUTPUT hook on loopback, checks that
+invalid sysctl writes and a table resize preserve pending flows, then forces
+a flush. It verifies the exported flow counters and the NetFlow v5, v9 and
+IPFIX datagrams at a local collector, unloading the module after each check.
+
+To repeat the smoke test with the same kernel configuration as CI, install
+GCC with static libc, cpio and QEMU for x86, then run the following with a
+matching kernel image and module. No host module installation is needed.
+
+```sh
+bash tests/kernel-smoke.sh /path/to/linux/arch/x86/boot/bzImage ./ipt_NETFLOW.ko
+```
 
 ## Bug report verification: 2026-11-12
 

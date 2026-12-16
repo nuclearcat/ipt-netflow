@@ -1,100 +1,68 @@
-# github workflow to test ipt-netflow on various vanilla kernels
 name: Kernels Build and Test
 on:
-# manually triggered workflow
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: '23 5 * * 1'
   workflow_dispatch:
     inputs:
       kernel_set:
         description: Kernels to test
         required: true
         type: choice
-        default: worktree-matrix
+        default: latest-releases
         options:
-          - worktree-matrix
           - latest-releases
+          - worktree-matrix
           - mainline-next
           - ubuntu-distro
           - all
 
-#    pull_request:
-#    branches:
-#      - main
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  regressions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsnmp-dev ruby
+      - name: Run regression tests
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          for test in tests/test_*.py; do
+            echo "Running $test"
+            python3 -B "$test"
+          done
+          python3 tests/test_snmp.py --row
+          ruby tests/test_irqtop.rb
+
   prepare-matrix:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.kernels.outputs.matrix }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Build kernel matrix
         id: kernels
         env:
-          KERNEL_SET: ${{ inputs.kernel_set || 'worktree-matrix' }}
+          KERNEL_SET: ${{ inputs.kernel_set || 'latest-releases' }}
         run: |
-          python3 <<'PY'
-          import json
-          import os
-          import urllib.request
-
-          kernel_set = os.environ.get("KERNEL_SET") or "worktree-matrix"
-          with open(".github/kernel-matrix.json", encoding="utf-8") as config_file:
-              matrix_config = json.load(config_file)
-          worktree_versions = [matrix_config["latest"], *matrix_config["lts"]]
-
-          matrix = []
-
-          def add_release(version, name=None, url=None):
-              matrix.append({
-                  "name": name or f"Linux {version}",
-                  "source": "release",
-                  "version": version,
-                  "url": url or "",
-              })
-
-          if kernel_set in ("worktree-matrix", "all"):
-              for version in worktree_versions:
-                  add_release(version)
-
-          if kernel_set in ("latest-releases", "all"):
-              with urllib.request.urlopen("https://www.kernel.org/releases.json") as response:
-                  releases = json.load(response)["releases"]
-
-              seen = {entry["version"] for entry in matrix if entry["source"] == "release"}
-              for release in releases:
-                  version = release.get("version")
-                  source_url = release.get("source")
-                  if not version or not source_url or release.get("iseol") or version in seen:
-                      continue
-                  add_release(version, f"{release.get('moniker', 'release')} {version}", source_url)
-                  seen.add(version)
-
-          if kernel_set in ("mainline-next", "all"):
-              matrix.extend([
-                  {
-                      "name": "mainline master",
-                      "source": "git",
-                      "repo": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
-                      "ref": "master",
-                      "dir": "linux-mainline-master",
-                  },
-                  {
-                      "name": "linux-next master",
-                      "source": "git",
-                      "repo": "https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git",
-                      "ref": "master",
-                      "dir": "linux-next-master",
-                  },
-              ])
-
-          # ubuntu-distro is handled by a separate job with its own static matrix,
-          # so an empty vanilla matrix is expected for that selection.
-          if not matrix and kernel_set != "ubuntu-distro":
-              raise SystemExit(f"No kernels selected for kernel_set={kernel_set!r}")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print("matrix=" + json.dumps(matrix, separators=(",", ":")), file=output)
-          PY
+          matrix=$(python3 .github/kernel_matrix.py "$KERNEL_SET")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   test-kernels:
     needs: prepare-matrix
@@ -106,69 +74,67 @@ jobs:
         include: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
     name: Test with ${{ matrix.name }}
     steps:
-        - name: Checkout repository
-          uses: actions/checkout@v4
-          with:
-            fetch-depth: 0  # Fetch all history for all branches and tags
-            path: ipt-netflow
-        - name: Install dependencies
-          run: |
-            sudo apt-get update
-            sudo apt-get install -y flex bison libelf-dev bc libxtables-dev pkg-config dkms git wget xz-utils
-        - name: Fetch kernel source
-          run: |
-            set -euo pipefail
-            if [ "${{ matrix.source }}" = "release" ]; then
-              KERNEL_URL="${{ matrix.url }}"
-              if [ -z "$KERNEL_URL" ]; then
-                KERNEL_MAJOR="${{ matrix.version }}"
-                KERNEL_MAJOR="${KERNEL_MAJOR%%.*}"
-                KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/linux-${{ matrix.version }}.tar.xz"
-              fi
-              KERNEL_TARBALL="$(basename "$KERNEL_URL")"
-              echo "Downloading kernel from $KERNEL_URL"
-              wget --progress=dot:giga -O "$KERNEL_TARBALL" "$KERNEL_URL"
-              tar -xf "$KERNEL_TARBALL"
-              echo "KERNEL_DIR=linux-${{ matrix.version }}" >> "$GITHUB_ENV"
-            else
-              git clone --depth 1 --branch "${{ matrix.ref }}" "${{ matrix.repo }}" "${{ matrix.dir }}"
-              echo "KERNEL_DIR=${{ matrix.dir }}" >> "$GITHUB_ENV"
-            fi
-        - name: Configure and build kernel
-          run: |
-            cd "$KERNEL_DIR"
-            make tinyconfig
-            ./scripts/config --enable CONFIG_X86_64
-            ./scripts/config --enable CONFIG_NET
-            ./scripts/config --enable CONFIG_INET
-            ./scripts/config --enable CONFIG_IPV6
-            ./scripts/config --enable CONFIG_NETFILTER
-            ./scripts/config --enable CONFIG_BRIDGE
-            ./scripts/config --enable CONFIG_BRIDGE_NETFILTER
-            ./scripts/config --enable CONFIG_NETFILTER_ADVANCED
-            ./scripts/config --enable CONFIG_NF_CONNTRACK
-            ./scripts/config --enable CONFIG_NF_CONNTRACK_EVENTS
-            ./scripts/config --enable CONFIG_MODULES
-            ./scripts/config --enable CONFIG_SYSCTL
-            ./scripts/config --enable CONFIG_PROC_FS
-            ./scripts/config --enable CONFIG_NF_NAT
-            ./scripts/config --enable CONFIG_IP6_NF_IPTABLES
-            make olddefconfig
-            make -j$(nproc)
-            cd ..
-        - name: Build ipt-netflow
-          run: |
-            ls -la
-            cd ipt-netflow
-            ./configure --kdir="../$KERNEL_DIR" --enable-promisc --enable-natevents --enable-macaddress --enable-vlan --enable-direction --enable-sample
-            make
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          path: ipt-netflow
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison libelf-dev libssl-dev bc libxtables-dev \
+            pkg-config git curl xz-utils qemu-system-x86 cpio
+      - name: Fetch kernel source
+        env:
+          SOURCE: ${{ matrix.source }}
+          URL: ${{ matrix.url }}
+        run: |
+          if [ "$SOURCE" = release ]; then
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 --output linux.tar "$URL"
+            mkdir linux
+            tar -xf linux.tar -C linux --strip-components=1
+          else
+            git clone --depth 1 --branch master "$URL" linux
+          fi
+      - name: Configure and build kernel
+        working-directory: linux
+        run: |
+          make tinyconfig
+          ./scripts/config -e 64BIT -e MODULES -e MODULE_UNLOAD -e SYSFS -e PROC_FS -e PROC_SYSCTL \
+            -e NET -e INET -e IPV6 -e NETFILTER -e NETFILTER_ADVANCED -e NETFILTER_XTABLES \
+            -e IP_NF_IPTABLES -e IP6_NF_IPTABLES -e NF_CONNTRACK -e NF_CONNTRACK_EVENTS \
+            -e NF_NAT -e BRIDGE -e BRIDGE_NETFILTER -e VLAN_8021Q
+          # Boot the same kernel and module in an isolated, serial-only guest.
+          ./scripts/config -e PRINTK -e BLK_DEV_INITRD -e BINFMT_ELF -e TTY -e SERIAL_8250 \
+            -e SERIAL_8250_CONSOLE -e FUTEX -e POSIX_TIMERS -e MULTIUSER -e SMP
+          make olddefconfig
+          for opt in X86_64 MODULES MODULE_UNLOAD SYSCTL NETFILTER_XTABLES IPV6 NF_NAT NF_CONNTRACK_EVENTS BRIDGE_NETFILTER; do
+            grep -qx "CONFIG_$opt=y" .config || { echo "Missing CONFIG_$opt"; exit 1; }
+          done
+          make -j"$(nproc)"
+      - name: Build and test ipt-netflow with defaults
+        working-directory: ipt-netflow
+        run: |
+          ./configure --kdir="$GITHUB_WORKSPACE/linux"
+          make
+          bash tests/kernel-smoke.sh "$GITHUB_WORKSPACE/linux/arch/x86/boot/bzImage" ipt_NETFLOW.ko
+      - name: Build and test ipt-netflow with optional features
+        working-directory: ipt-netflow
+        run: |
+          ./configure --kdir="$GITHUB_WORKSPACE/linux" --enable-promisc --promisc-mpls \
+            --enable-natevents --enable-macaddress --enable-vlan --enable-direction \
+            --enable-sampler=hash --enable-aggregation --enable-rand-tpl-id \
+            --enable-physdev --enable-physdev-override --enable-snmp-rules
+          make
+          bash tests/kernel-smoke.sh "$GITHUB_WORKSPACE/linux/arch/x86/boot/bzImage" ipt_NETFLOW.ko
 
   # Build against Ubuntu's *packaged* kernel headers rather than vanilla kernel.org
   # sources. Canonical backports netfilter/skb changes into their stable trees, so a
   # compat.h break can hit Ubuntu users while the vanilla build of the same version
   # passes. Each entry runs in the matching container so gcc matches the kernel's.
   test-ubuntu-kernels:
-    if: contains(fromJSON('["ubuntu-distro","all"]'), inputs.kernel_set || 'worktree-matrix')
+    if: inputs.kernel_set == 'ubuntu-distro' || inputs.kernel_set == 'all'
     runs-on: ubuntu-latest
     container: ubuntu:${{ matrix.release }}
     strategy:
@@ -210,9 +176,10 @@ jobs:
               build-essential flex bison libelf-dev bc pkg-config \
               libxtables-dev git ca-certificates "${{ matrix.headers }}"
         - name: Checkout repository
-          uses: actions/checkout@v4
+          uses: actions/checkout@v7
           with:
-            fetch-depth: 0  # Fetch all history for all branches and tags
+            fetch-depth: 0
+            persist-credentials: false
         - name: Resolve kernel version and matching compiler
           env:
             DEBIAN_FRONTEND: noninteractive
@@ -220,7 +187,7 @@ jobs:
             set -eu
             # The container's uname -r reports the *runner host* kernel, so derive the
             # version from what the headers package actually dropped in /lib/modules.
-            KVER=$(ls -1 /lib/modules | sort -V | tail -1)
+            KVER=$(find /lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -1)
             test -e "/lib/modules/$KVER/build/Makefile" || {
               echo "no build tree for $KVER" >&2; exit 1; }
             echo "Ubuntu ${{ matrix.release }} / ${{ matrix.headers }} -> $KVER"
@@ -234,7 +201,7 @@ jobs:
             CC_BIN=$(sed -n 's/^CONFIG_CC_VERSION_TEXT="\([^ "]*\).*/\1/p' "/lib/modules/$KVER/build/.config")
             echo "kernel was built with: ${CC_BIN:-unknown} (container default: gcc $(gcc -dumpversion))"
             case "$CC_BIN" in
-              *-gcc-[0-9]*)
+              gcc-[0-9]*|*-gcc-[0-9]*)
                 GCC_PKG="gcc-${CC_BIN##*-}"
                 apt-get install -y --no-install-recommends "$GCC_PKG"
                 update-alternatives --install /usr/bin/gcc gcc "/usr/bin/$GCC_PKG" 100
@@ -244,5 +211,6 @@ jobs:
             echo "KVER=$KVER" >> "$GITHUB_ENV"
         - name: Build ipt-netflow
           run: |
-            ./configure --kver="$KVER" --enable-promisc --enable-natevents --enable-macaddress --enable-vlan --enable-direction --enable-sample
+            ./configure --kver="$KVER" --enable-promisc --enable-natevents --enable-macaddress --enable-vlan --enable-direction --enable-sampler \
+              --enable-physdev --enable-physdev-override --enable-snmp-rules
             make

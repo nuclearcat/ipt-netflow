@@ -1,8 +1,8 @@
 # ipt_NETFLOW
 
 [![Kernel CI](https://github.com/nuclearcat/ipt-netflow/actions/workflows/testing-kernels.yaml/badge.svg?branch=master)](https://github.com/nuclearcat/ipt-netflow/actions/workflows/testing-kernels.yaml)
-[![Latest tested kernel](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnuclearcat%2Fipt-netflow%2Fmaster%2F.github%2Fkernel-matrix.json&query=%24.latest&label=latest%20kernel&logo=linux&logoColor=black&color=FCC624)](https://github.com/nuclearcat/ipt-netflow/actions/workflows/testing-kernels.yaml)
-[![Tested LTS kernels](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnuclearcat%2Fipt-netflow%2Fmaster%2F.github%2Fkernel-matrix.json&query=%24.lts&label=LTS%20kernels&color=2ea44f)](https://github.com/nuclearcat/ipt-netflow/actions/workflows/testing-kernels.yaml)
+[![Pinned stable kernel](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnuclearcat%2Fipt-netflow%2Fmaster%2F.github%2Fkernel-matrix.json&query=%24.latest&label=pinned%20stable&logo=linux&logoColor=black&color=FCC624)](https://github.com/nuclearcat/ipt-netflow/actions/workflows/testing-kernels.yaml)
+[![Pinned LTS kernels](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnuclearcat%2Fipt-netflow%2Fmaster%2F.github%2Fkernel-matrix.json&query=%24.lts&label=pinned%20LTS&color=2ea44f)](https://github.com/nuclearcat/ipt-netflow/actions/workflows/testing-kernels.yaml)
 
 High-performance NetFlow v5, v9, and IPFIX flow-data export module for Linux.
 It supports iptables NETFLOW targets and direct netfilter-hook capture for
@@ -43,8 +43,9 @@ by <denys.f@collabora.com> since 2025.
      Such as metering, exporting, sampling stat and reliability stat, sampling 
      configuration, network devices ifName, ifDescr list.
 
-   * Automated CI tests current stable and LTS Linux releases, with the exact
-     kernel versions shown in the badges above.
+   * [Kernel CI](tests/README.md#kernel-ci) builds and boots the current
+     stable, longterm and mainline releases listed by kernel.org. The badges
+     above show the pinned versions available for repeatable manual runs.
 
    * Module load time and run-time (via sysctl) configuration.
 
