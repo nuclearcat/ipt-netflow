@@ -466,6 +466,28 @@ static inline unsigned short sampler_nf_v5(void)
 {
 	return (get_sampler_mode_nf() << SAMPLER_SHIFT) | get_sampler_interval();
 }
+
+static bool sample_flow(const struct ipt_netflow *nf, unsigned char mode)
+{
+	/* Hash sampling already selected and counted packets before lookup.
+	 * Only the selected flow count becomes known at export time. */
+	if (mode != SAMPLER_HASH) {
+		const unsigned int interval = get_sampler_interval();
+		unsigned int val;
+
+		atomic64_inc(&flows_observed);
+		NETFLOW_STAT_ADD_ATOMIC(pkts_observed, nf->nr_packets);
+		if (mode == SAMPLER_DETERMINISTIC)
+			val = nf->sampler_count % interval;
+		else
+			val = prandom_u32_max(interval);
+		if (val)
+			return false;
+		NETFLOW_STAT_ADD_ATOMIC(pkts_selected, nf->nr_packets);
+	}
+	atomic64_inc(&flows_selected);
+	return true;
+}
 #endif
 
 /* return value is different from usual snprintf */
@@ -4119,7 +4141,8 @@ static void export_stat_st_ts(const unsigned int tpl_mask, struct ipt_netflow_st
 		case samplingSize:
 		case samplingFlowInterval:
 						*ptr = 1 /* always 'one-out-of' */; break;
-		case samplingFlowSpacing:
+		case samplingFlowSpacing:	/* Unselected flows between samples. */
+						put_unaligned_be16(get_sampler_interval() - 1, ptr); break;
 		case samplingPopulation:
 		case FLOW_SAMPLER_RANDOM_INTERVAL:
 						put_unaligned_be16(get_sampler_interval(), ptr); break;
@@ -4634,34 +4657,9 @@ static int netflow_scan_and_export(const int flush)
 		NETFLOW_STAT_ADD_ATOMIC(traf_out, nf->nr_bytes);
 		list_del(&nf->flows_list);
 #ifdef ENABLE_SAMPLER
-		if (mode) {
-			const unsigned int interval = get_sampler_interval();
-			unsigned int val; /* [0..interval) */
-
-			atomic64_inc(&flows_observed);
-			NETFLOW_STAT_ADD_ATOMIC(pkts_observed, nf->nr_packets);
-			switch (mode) {
-			case SAMPLER_DETERMINISTIC:
-				val = nf->sampler_count % interval;
-				break;
-			case SAMPLER_RANDOM:
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,1,0)
-    			val = get_random_u32_below(interval);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5,10,0)
-    			val = prandom_u32_max(interval);
-#else
-    			val = prandom_u32() % interval;
-#endif
-				break;
-			default: /* SAMPLER_HASH */
-				val = 0;
-			}
-			if (val) {
-				ipt_netflow_free(nf);
-				continue;
-			}
-			atomic64_inc(&flows_selected);
-			NETFLOW_STAT_ADD_ATOMIC(pkts_selected, nf->nr_packets);
+		if (mode && !sample_flow(nf, mode)) {
+			ipt_netflow_free(nf);
+			continue;
 		}
 #endif
 		netflow_export_flow(nf);
