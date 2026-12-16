@@ -6,7 +6,6 @@
 # License: GPL-2.0-only.
 
 require 'getoptlong'
-require 'curses'
 require 'stringio'
 
 @imode = :both
@@ -37,7 +36,7 @@ GetoptLong.new(
     puts " and rps/xps affinity ('+' rx, '-' tx, '*' tx/rx)."
     puts " Can show packet rate per eth queue."
     puts
-    puts " Usage: #{$0} [-h] [-d #{@delay}] [-b] [-t|-x] [-i|-s] [-r]"
+    puts " Usage: #{$0} [-h] [-d seconds] [-b] [-t|-x] [-i|-s] [-e] [-r]"
     puts "    -d  --delay=n  refresh interval"
     puts "    -s  --softirq  select softirqs only"
     puts "    -i  --irq      select hardware irqs only"
@@ -66,7 +65,7 @@ GetoptLong.new(
     @imode = :irq
   when /--soft/
     @imode = :soft
-  when /--pps/
+  when '--eth'
     @pps = true
   when /--nocolor/
     @color = false
@@ -81,17 +80,19 @@ abort 'Refresh interval must be a finite number greater than zero' unless @delay
 @count = ARGV.shift.to_f if ARGV[0].to_i > 0
 
 def read_table(tag, file)
-  @cpus = []
   lines = IO.readlines(file)
-  @cpus = lines[0].scan(/CPU\d+/)
-  @icpus = @cpus if tag == 'i'
-  lines[2..-1].each do |li|
-    irq, stat, desc = li.match(/^\s*(\S+):((?:\s+\d+)+)(.*)$/).captures
+  cpus = lines.shift.to_s.scan(/CPU\d+/)
+  @icpus = cpus if tag == 'i' || @icpus.nil? || @icpus.empty?
+  lines.each do |li|
+    row = li.match(/^\s*(\S+):((?:\s+\d+)+)(.*)$/)
+    next unless row
+    irq, stat, desc = row.captures
     stat = stat.scan(/\d+/)
     @irqs << [tag, irq, desc]
     stat.each_with_index do |val, i|
       # interruptsN, 's|i', irq'N', 'cpuX', 'descr...'
-      @stats << [val.to_i, tag, irq, @cpus[i], desc.strip]
+      break unless cpus[i]
+      @stats << [val.to_i, tag, irq, cpus[i], desc.strip]
     end
   end
 end
@@ -166,8 +167,11 @@ def ethtool_grab_stat(dev = nil)
     @devlist.each {|e| ethtool_grab_stat(e)}
     return
   end
-  h = Hash.new {|k,v| k[v] = Array.new}
-  t = `ethtool -S #{dev} 2>/dev/null`
+  begin
+    t = IO.popen(['ethtool', '-S', dev], err: File::NULL, &:read)
+  rescue Errno::ENOENT
+    return
+  end
   return if t == ''
   t.split("\n").map { |e|
     e.split(':')
@@ -188,43 +192,37 @@ def ethtool_grab_stat(dev = nil)
   }
 end
 
+# Drivers can omit counters, and queues may appear or reset between reads.
+def eth_delta(*keys)
+  n = @est.dig(*keys)
+  o = @esto.dig(*keys)
+  n - o if n.is_a?(Integer) && o.is_a?(Integer) && n >= o
+end
+
 def e_queue_stat(dev, qdir, qnr, k)
-  n = @est[dev][qdir][qnr][k]
-  o = @esto[dev][qdir][qnr][k]
-  d = (n - o) / @edt
-  if d > 0
-    "%s:%d" % [qdir, d]
-  else
-    nil
-  end
+  d = eth_delta(dev, qdir, qnr, k)
+  "%s:%d" % [qdir, d / @edt] if d && d > 0 && @edt && @edt > 0
 end
 
 def e_dev_stat(dev, k, ks)
-  n = @est[dev][k]
-  o = @esto[dev][k]
-  r = (n - o) / @edt
-  ks = k unless ks
-  "%s:%d" % [ks, r]
+  d = eth_delta(dev, k)
+  "%s:%d" % [ks || k, d / @edt] if d && @edt && @edt > 0
 end
 
 def e_queue_stat_err(dev, qdir, qnr)
   r = []
   ek = @est[dev][qdir][qnr].keys.reject{|e| e =~ /^(bytes|packets)$/}
   ek.each do |k|
-    n = @est[dev][qdir][qnr][k]
-    o = @esto[dev][qdir][qnr][k]
-    d = n - o
-    r << "%s_%s:%d" % [qdir, k, d] if d.to_i > 0
+    d = eth_delta(dev, qdir, qnr, k)
+    r << "%s_%s:%d" % [qdir, k, d] if d && d > 0
   end
   r
 end
 
 # this is not rate
 def e_dev_stat_sum(dev, rk, ks)
-  ek = @est[dev].keys.reject{|ek| !(ek =~ rk)}
-  n = ek.inject(0) {|sum,k| sum += @est[dev][k].to_i}
-  o = ek.inject(0) {|sum,k| sum += @esto[dev][k].to_i rescue 0}
-  r = (n - o)
+  ek = @est[dev].keys.grep(rk)
+  r = ek.inject(0) { |sum, k| sum + (eth_delta(dev, k) || 0) }
   if r > 0
     "%s:%d" % [ks, r]
   else
@@ -307,6 +305,7 @@ def calc_cpu
   @cSIrq  = Hash.new(0)
   # user, nice, system, [3] idle, [4] iowait, irq, softirq, etc.
   @cstat.each do |c, d|
+    next unless @hcstat[c]
     d = d.zip(@hcstat[c]).map {|a, b| a - b}
     c = c.upcase
     sum = d.reduce(:+)
@@ -534,6 +533,7 @@ if @batch
   exit 0
 end
 
+require 'curses'
 Curses.init_screen
 Curses.start_color
 Curses.cbreak
