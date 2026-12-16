@@ -1579,7 +1579,7 @@ static int sndbuf_procctl(PROC_CTL_TABLE *ctl, int write, BEFORE2632(struct file
 
 	lctl.data = &sndbuf;
 	ret = proc_dointvec(&lctl, write, BEFORE2632(filp,) buffer, lenp, fpos);
-	if (!write)
+	if (ret < 0 || !write || !*lenp)
 		return ret;
 	if (sndbuf < SOCK_MIN_SNDBUF)
 		sndbuf = SOCK_MIN_SNDBUF;
@@ -1674,27 +1674,34 @@ static int promisc_procctl(PROC_CTL_TABLE *ctl, int write, BEFORE2632(struct fil
 #endif
 
 #ifdef ENABLE_SAMPLER
-static int parse_sampler(char *ptr);
+static int parse_sampler(const char *ptr, struct sampling *next);
+static void set_sampler(struct sampling next);
 static int sampler_procctl(PROC_CTL_TABLE *ctl, int write, BEFORE2632(struct file *filp,)
 			 void __user *buffer, size_t *lenp, loff_t *fpos)
 {
 	int ret;
 	char new_buf[sizeof(sampler_buf)];
+	struct sampling next;
 	ctl_table_no_const lctl = *ctl;
 
+	if (write && *lenp >= sizeof(new_buf))
+		return -E2BIG;
+	if (write && !*lenp)
+		return 0;
 	if (debug > 1)
 		printk(KERN_INFO "sampler_procctl (%d) %u %llu\n", write, (unsigned int)(*lenp), *fpos);
 	mutex_lock(&string_config_lock);
 	memcpy(new_buf, sampler_buf, sizeof(new_buf));
 	lctl.data = new_buf;
 	ret = proc_dostring(&lctl, write, BEFORE2632(filp,) buffer, lenp, fpos);
-	if (ret >= 0 && write) {
+	if (!ret && write)
+		ret = parse_sampler(new_buf, &next);
+	if (!ret && write) {
 		int cpu;
 
 		pause_scan_worker();
 		netflow_scan_and_export(AND_FLUSH);
-		/* paused for sampling_code reads to be consistent */
-		ret = parse_sampler(new_buf);
+		set_sampler(next);
 		/* resend templates */
 		ts_sampler_last = 0;
 		/* zero stat */
@@ -1759,7 +1766,7 @@ static int flush_procctl(PROC_CTL_TABLE *ctl, int write, BEFORE2632(struct file 
 	lctl.data = &val;
 	ret = proc_dointvec(&lctl, write, BEFORE2632(filp,) buffer, lenp, fpos);
 
-	if (!write)
+	if (ret < 0 || !write || !*lenp)
 		return ret;
 
 	if (val > 0) {
@@ -1788,7 +1795,7 @@ static int protocol_procctl(PROC_CTL_TABLE *ctl, int write, BEFORE2632(struct fi
 	lctl.data = &ver;
 	ret = proc_dointvec(&lctl, write, BEFORE2632(filp,) buffer, lenp, fpos);
 
-	if (!write)
+	if (ret < 0 || !write || !*lenp)
 		return ret;
 
 	switch (ver) {
@@ -1821,7 +1828,7 @@ static int natevents_procctl(PROC_CTL_TABLE *ctl, int write, BEFORE2632(struct f
 	lctl.data = &val;
 	ret = proc_dointvec(&lctl, write, BEFORE2632(filp,) buffer, lenp, fpos);
 
-	if (!write)
+	if (ret < 0 || !write || !*lenp)
 		return ret;
 
 	if (natevents && !val)
@@ -2222,7 +2229,7 @@ static void add_usock(struct ipt_netflow_sock *usock)
 	mutex_unlock(&sock_lock);
 }
 
-#if defined(ENABLE_SAMPLER) || defined(SNMP_RULES)
+#ifdef SNMP_RULES
 static inline int xisdigit(int ch)
 {
 	return (ch >= '0') && (ch <= '9');
@@ -2239,67 +2246,60 @@ static inline int simple_atoi(const char *p)
 #endif
 
 #ifdef ENABLE_SAMPLER
-static void set_sampler(const unsigned char mode, const unsigned short interval)
+/* Validate the entire setting before flushing flows or changing counters.
+ * Keep accepting abbreviations such as d:100 and rand:10. */
+static int parse_sampler(const char *ptr, struct sampling *next)
 {
-	struct sampling s;
+	const char *p = strchr(ptr, ':');
+	size_t len = strlen(ptr);
+	unsigned int interval = 0;
 
-	s.mode = mode;
-	s.interval = interval;
-	if (!mode || interval > SAMPLER_INTERVAL_M) {
-		*sampler_buf = 0;
-		samp.v32 = s.v32;
-		printk(KERN_ERR "ipt_NETFLOW: flow sampling is disabled.\n");
-	} else {
-		sampling_ts.first = ktime_get_real();
-		/* no race here, because exporting process is stopped */
-		samp.v32 = s.v32;
-		sprintf(sampler_buf, "%s:%u", sampler_mode_string(), interval);
-		printk(KERN_ERR "ipt_NETFLOW: flow sampling is enabled, mode %s one-out-of %u.\n",
-		    sampler_mode_string(), interval);
+	next->v32 = 0;
+	if (len >= sizeof(sampler_buf))
+		return -E2BIG;
+	if (!len || !strcmp(ptr, "0") || !strncasecmp(ptr, "none", len) ||
+	    !strncasecmp(ptr, "off", len))
+		return 0;
+	if (!p || p == ptr)
+		return -EINVAL;
+	len = p - ptr;
+	if (!strncasecmp(ptr, "deterministic", len))
+		next->mode = SAMPLER_DETERMINISTIC;
+	else if (!strncasecmp(ptr, "random", len))
+		next->mode = SAMPLER_RANDOM;
+#ifdef SAMPLING_HASH
+	else if (!strncasecmp(ptr, "hash", len))
+		next->mode = SAMPLER_HASH;
+#endif
+	else
+		return -EINVAL;
+	for (++p; *p; p++) {
+		if (!isdigit(*p))
+			return -EINVAL;
+		interval = interval * 10 + (*p - '0');
+		if (interval > SAMPLER_INTERVAL_M)
+			return -EINVAL;
 	}
+	if (interval < 2)
+		return -EINVAL;
+	next->interval = interval;
+	return 0;
 }
 
-static int parse_sampler(char *ptr)
+static void set_sampler(struct sampling next)
 {
-	char *p;
-	unsigned char mode;
-	unsigned int val;
-	int ret = 0;
-
-	switch (tolower(*ptr)) {
-	case 'd': mode = SAMPLER_DETERMINISTIC; break;
-	case 'r': mode = SAMPLER_RANDOM; break;
-#ifdef SAMPLING_HASH
-	case 'h': mode = SAMPLER_HASH; break;
-#endif
-	default:
-		printk(KERN_ERR "ipt_NETFLOW: sampler parse error (%s '%s').\n",
-		    "unknown mode", ptr);
-		ret = -EINVAL;
-		fallthrough;
-	case '\0': /* empty */
-	case 'n':  /* none */
-	case 'o':  /* off */
-	case '0':  /* zero */
-		  set_sampler(0, 0);
-		  return ret;
+	/* Publish the mode and interval together for packet-path readers. */
+	WRITE_ONCE(samp.v32, next.v32);
+	if (!next.mode) {
+		*sampler_buf = 0;
+		printk(KERN_INFO "ipt_NETFLOW: flow sampling is disabled.\n");
+	} else {
+		sampling_ts.first = ktime_get_real();
+		snprintf(sampler_buf, sizeof(sampler_buf), "%s:%u",
+			 sampler_mode_string(), next.interval);
+		printk(KERN_INFO "ipt_NETFLOW: flow sampling is enabled, mode %s one-out-of %u.\n",
+		    sampler_mode_string(), next.interval);
 	}
-	p = strchr(ptr, ':');
-	if (!p) {
-		printk(KERN_ERR "ipt_NETFLOW: sampler parse error (%s '%s').\n",
-		    "no interval specified", ptr);
-		set_sampler(0, 0);
-		return -EINVAL;
-	}
-	val = simple_atoi(++p);
-	if (val < 2 || val > SAMPLER_INTERVAL_M) {
-		printk(KERN_ERR "ipt_NETFLOW: sampler parse error (%s '%s').\n",
-		    "illegal interval", p);
-		set_sampler(0, 0);
-		return -EINVAL;
-	}
-	set_sampler(mode, val);
-	return 0;
 }
 #endif
 
@@ -5410,7 +5410,7 @@ do_protocols:
 #ifdef SAMPLING_HASH
 	hash = __hash_netflow(&tuple);
 	{
-		struct sampling hs = samp;
+		struct sampling hs = { .v32 = READ_ONCE(samp.v32) };
 
 		if (hs.mode == SAMPLER_HASH) {
 			NETFLOW_STAT_INC(pkts_observed);
@@ -5833,11 +5833,26 @@ static int __init ipt_netflow_init(void)
 {
 	int i;
 	int ret = -ENOMEM;
+#ifdef ENABLE_SAMPLER
+	struct sampling initial;
+#endif
 
 	if (protocol != 5 && protocol != 9 && protocol != 10) {
 		printk(KERN_ERR "ipt_NETFLOW: unsupported protocol version %d\n", protocol);
 		return -EINVAL;
 	}
+#ifdef ENABLE_SAMPLER
+	ret = parse_sampler(sampler ?: "", &initial);
+	if (ret < 0) {
+		printk(KERN_ERR "ipt_NETFLOW: invalid sampler setting.\n");
+		return ret;
+	}
+	set_sampler(initial);
+	sampler = sampler_buf;
+#ifdef SAMPLING_HASH
+	hash_seed = prandom_u32();
+#endif
+#endif
 
 	printk(KERN_INFO "ipt_NETFLOW version %s, srcversion %s\n",
 		IPT_NETFLOW_VERSION, THIS_MODULE->srcversion);
@@ -5945,19 +5960,6 @@ static int __init ipt_netflow_init(void)
 	mutex_unlock(&aggr_config_lock);
 	if (ret < 0)
 		goto err_free_aggregation;
-#endif
-
-#ifdef ENABLE_SAMPLER
-	if (!sampler)
-		sampler = sampler_buf;
-	if (sampler != sampler_buf) {
-		strscpy(sampler_buf, sampler, sizeof(sampler_buf));
-		sampler = sampler_buf;
-	}
-	parse_sampler(sampler);
-#ifdef SAMPLING_HASH
-	hash_seed = prandom_u32();
-#endif
 #endif
 
 #ifdef ENABLE_RANDOM_TEMPLATE_IDS

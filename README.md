@@ -434,8 +434,10 @@ string is limited to 255 characters.
 ### `sampler=MODE:N`
 
 Enable flow sampling (RFC 7014), where `N` is a population size from 2 through
-16383. This is flow sampling, not packet sampling (PSAMP). Set the value to `0`
-or empty to disable it.
+16383. The sampler selects whole flows. Set the value to `0` or empty to
+disable sampling. An invalid `sampler` parameter prevents the module from
+loading. A rejected sampler sysctl write preserves the current settings,
+pending flows and sampling counters.
 
 - `deterministic:N` — Select every Nth observed flow (systematic count-based
   sampling in IPFIX).

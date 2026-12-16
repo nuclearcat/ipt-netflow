@@ -102,13 +102,14 @@ static uint32_t counted_murmur3(const void *p,uint32_t n,uint32_t seed) {
  hash_calls++;return murmur3(p,n,seed);
 }
 #define murmur3(p,n,s) counted_murmur3(p,n,s)
-struct sampling {unsigned mode,interval;};
-static struct sampling samp;
-#define SAMPLER_HASH 3
+#define READ_ONCE(x) (x)
 #define IPT_CONTINUE 0
+typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 '''
+prefix += src[src.index('#define SAMPLER_SHIFT'):src.index('\n#endif', src.index('struct sampling {'))] + '\n'
 allocation = r'''
 static struct ipt_netflow *allocate(const struct ipt_netflow_tuple *tuple,uint32_t hash) {
  struct ipt_netflow *nf=calloc(1,sizeof(*nf));assert(nf);
@@ -226,7 +227,7 @@ end = r'''
  for(unsigned id=0;id<STEADY;id++) account(id);
  verify();
 #ifdef SAMPLING_HASH
- samp=(struct sampling){SAMPLER_HASH,4};
+ samp=(struct sampling){.mode=SAMPLER_HASH,.interval=4};
  for(unsigned id=0;id<STEADY;id++) {
   struct ipt_netflow_tuple tuple={id};
   uint64_t before=accounted;
